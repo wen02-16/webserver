@@ -1,0 +1,9 @@
+# 统一用 LF：Windows 上如果存成 CRLF，.sh 在 WSL 里会报 $'\r': command not found
+* text=auto eol=lf
+
+# 二进制文件不做换行转换
+*.png binary
+*.jpg binary
+
+# 脚本明确用 LF
+*.sh text eol=lf

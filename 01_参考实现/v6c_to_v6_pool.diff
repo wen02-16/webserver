@@ -1,0 +1,248 @@
+diff --git a/v6c_pool_unsafe.cpp b/v6_pool.cpp
+index 24a5ec6..dfe4b8c 100644
+--- a/v6c_pool_unsafe.cpp
++++ b/v6_pool.cpp
+@@ -1,26 +1,28 @@
+-// v6c_pool_unsafe.cpp —— V6 第 2 步：把"干活"丢进线程池（反面教材，会 UAF）
++// v6_pool.cpp —— V6 第 3 步 (b)：方案 A，worker 不碰对象
+ //
+-// 相对 ex08_my_http.cpp，一共只改了 5 处（找 ★ 标记）：
++// 相对 v6c_pool_unsafe（会读到垃圾 fd 的那版），改了 6 处（★标记）：
+ //
+-//   ★1 文件头加了 <condition_variable> <mutex> <queue> <thread>
+-//   ★2 顶部加了 ThreadPool 类（就是 v6b 那个，一字未改）
+-//   ★3 Connection 多拿一个 ThreadPool* 指针（构造函数的第三个参数）
+-//   ★4 Connection::handleread 里，切出完整请求之后不再自己处理，
+-//      而是 pool_->submit([...]{ 解析 + 造响应 + flush }) —— 主线程立刻撒手
+-//   ★5 HttpServer 多一个 pool_ 成员
++//   ★1 加 <sys/eventfd.h>
++//   ★2 EventLoop 多了三样：wakeupFd_（唤醒用的 eventfd）、pending_（别的线程投过来的任务）、
++//      runInLoop()（投递接口）、doPending()（主线程执行）
++//   ★3 Connection 继承 enable_shared_from_this，能交出 weak_ptr
++//   ★4 handleread 里提交任务的写法变了：
++//        旧：submit([this, msg]{ ... 直接改 this->out_ ... })      ← this 被交给别的线程
++//        新：submit([loop, wp, fd, msg]{ 只算 resp; loop->runInLoop(...) })
++//   ★5 Connection 加 finishResponse(resp)：这个函数只由主线程调用
++//   ★6 conns_ 从 unique_ptr 改成 shared_ptr
+ //
+-// ⚠️ 这个版本**故意留了一个洞**：
+-//    worker 线程拿着 Connection*（this）在干活，主线程随时可能把这条连接删掉。
+-//    压测时日志会出现 [conn fd=-1144139595] 这种垃圾值 —— 那就是 use-after-free。
+-//    修法见 v6_pool.cpp（方案 A：worker 只算字符串，weak_ptr + runInLoop 回主线程）。
++// 一句话：worker 从头到尾**看不到 Connection 这个类型**，它只算字符串；
++//         写回连接这件事，由主线程在自己这一轮里做。
+ //
+-// 编译：g++ -std=c++17 -g -O0 -Wall -pthread v6c_pool_unsafe.cpp -o v6c_pool_unsafe
++// 编译：g++ -std=c++17 -g -O0 -Wall -pthread v6_pool.cpp -o v6_pool
+ 
+ #include <sys/socket.h>
+ #include <netinet/in.h>
+ #include <arpa/inet.h>
+ #include <fcntl.h>
+ #include <sys/epoll.h>
++#include <sys/eventfd.h>      // ★1
+ #include <unistd.h>
+ 
+ #include <cerrno>
+@@ -28,14 +30,13 @@
+ #include <cstdio>
+ #include <functional>
+ #include <memory>
++#include <mutex>
+ #include <utility>
+ #include <vector>
+ #include <string>
+ #include <unordered_map>
+ 
+-// ★1
+ #include <condition_variable>
+-#include <mutex>
+ #include <queue>
+ #include <thread>
+ 
+@@ -47,7 +48,7 @@ static bool set_nonblock(int fd){
+     return ::fcntl(fd,F_SETFL,flags|O_NONBLOCK)>=0;
+ }
+ 
+-// ★2 线程池（和 v6b 一模一样）
++// 线程池（和 ex10 一样）
+ class ThreadPool {
+ public:
+     explicit ThreadPool(int n) {
+@@ -83,7 +84,7 @@ private:
+     bool stop_ = false;
+ };
+ 
+-//HTTP请求行解析
++//HTTP请求行解析（纯函数：只读入参，不碰任何对象）
+ static void parseRequestline(int fd,const std::string&msg){
+     size_t eol=msg.find("\r\n");
+     std::string line=(eol==std::string::npos)?msg:msg.substr(0,eol);
+@@ -99,7 +100,6 @@ static void parseRequestline(int fd,const std::string&msg){
+     std::printf("[conn fd=%d] 方法=%s  目标=%s  版本=%s\n",fd,method.c_str(),target.c_str(),version.c_str());
+ }
+ 
+-//HTTP响应构建
+ static std::string buildResponse(){
+     const std::string body="<h1>hello from V5</h1>\n";
+     std::string r;
+@@ -111,7 +111,6 @@ static std::string buildResponse(){
+     return r;
+ }
+ 
+-//channel类，fd的代理人
+ class EventLoop;
+ 
+ class channel{
+@@ -147,13 +146,26 @@ private:
+     std::function<void()> writeCb_;
+ };
+ 
++// ★2 EventLoop 现在能"被别的线程投递任务"
+ class EventLoop{
+ public:
+     EventLoop(){
+         epfd_ = ::epoll_create1(0);
+         if(epfd_<0) std::perror("epoll_create1");
++
++        wakeupFd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++        if(wakeupFd_<0) std::perror("eventfd");
++
++        wakeupCh_ = new channel(this, wakeupFd_);
++        wakeupCh_->setReadCallback([this]{ handleWakeup(); });
++        wakeupCh_->enableReading();
++    }
++
++    ~EventLoop(){
++        if(wakeupCh_){ wakeupCh_->disableAll(); delete wakeupCh_; }
++        if(wakeupFd_>=0) ::close(wakeupFd_);
++        if(epfd_>=0) ::close(epfd_);
+     }
+-    ~EventLoop(){ if(epfd_>=0) ::close(epfd_); }
+ 
+     void loop(){
+         epoll_event events[64];
+@@ -171,7 +183,18 @@ public:
+                 it->second->handleEvent(events[i].events);
+             }
+             if(postDispatch_) postDispatch_();
++            doPending();          // ★2 本轮派发完，执行别的线程投过来的任务
++        }
++    }
++
++    // ★2 任何线程都可以调它：塞任务 + 写 eventfd 叫醒主线程
++    void runInLoop(std::function<void()> f){
++        {
++            std::lock_guard<std::mutex> lk(pendingMtx_);
++            pending_.push_back(std::move(f));
+         }
++        uint64_t one = 1;
++        ::write(wakeupFd_, &one, sizeof(one));
+     }
+ 
+     void updatechannel(channel* ch){
+@@ -201,9 +224,28 @@ public:
+     void setPostDispatch(std::function<void()> f){postDispatch_=std::move(f);}
+ 
+ private:
++    void handleWakeup(){
++        uint64_t v=0;
++        while(::read(wakeupFd_,&v,sizeof(v))>0) { /* 读到 EAGAIN 为止，把计数清干净 */ }
++    }
++
++    void doPending(){
++        std::vector<std::function<void()>> tasks;
++        {
++            std::lock_guard<std::mutex> lk(pendingMtx_);
++            tasks.swap(pending_);       // 锁里只做交换，任务本身在锁外执行
++        }
++        for(auto& t:tasks) t();
++    }
++
+     int epfd_=-1;
++    int wakeupFd_=-1;
++    channel* wakeupCh_=nullptr;
+     std::unordered_map<int,channel*> channels_;
+     std::function<void()> postDispatch_;
++
++    std::mutex pendingMtx_;
++    std::vector<std::function<void()>> pending_;
+ };
+ void channel::update(){loop_->updatechannel(this);}
+ 
+@@ -262,9 +304,9 @@ private:
+     std::function<void(int,std::string)> newConnCb_;
+ };
+ 
+-class Connection{
++// ★3 继承 enable_shared_from_this：能交出 weak_ptr 让别人"看一眼"
++class Connection : public std::enable_shared_from_this<Connection> {
+ public:
+-    // ★3 多一个 pool 参数
+     Connection(EventLoop* loop,int fd,ThreadPool* pool):loop_(loop),fd_(fd),pool_(pool){
+         set_nonblock(fd_);
+         channel_=new channel(loop_,fd_);
+@@ -304,18 +346,35 @@ public:
+             std::string msg=in_.substr(0,pos+4);
+             in_.erase(0,pos+4);
+ 
+-            // ★4 主线程到这里就撒手了：活儿交给 worker，自己立刻回 epoll_wait
+-            pool_->submit([this,msg]{
+-                usleep(1000000);          // 假装的慢活
+-                parseRequestline(fd_,msg);
+-                out_.append(buildResponse());
+-                flush();
++            // ★4 worker 拿到的是：loop 指针、weak_ptr、fd 的拷贝、msg 的拷贝
++            //    没有 this，没有 Connection*，没有 shared_ptr 的所有权
++            EventLoop* loop = loop_;
++            std::weak_ptr<Connection> wp = weak_from_this();
++            int fdc = fd_;
++
++            pool_->submit([loop, wp, fdc, msg]{
++                // 想看"并行"现象时，把下面这行打开（假活 1 秒）；定稿版保持关闭
++                // usleep(1000000);
++                parseRequestline(fdc, msg);         // 纯函数
++                std::string resp = buildResponse(); // 纯函数
++                loop->runInLoop([wp, resp]{         // 交给主线程去写
++                    if (auto self = wp.lock()) {    // ★ 房子还在吗？
++                        self->finishResponse(resp);
++                    }                               // 不在就悄悄丢弃，什么都不发生
++                });
+             });
+         }
+     }
+ 
+     void handlewrite(){flush();}
+ 
++    // ★5 只由主线程调用
++    void finishResponse(const std::string& resp){
++        if(closed_) return;
++        out_ += resp;
++        flush();
++    }
++
+ private:
+     void flush(){
+         if(closed_) return;
+@@ -367,10 +426,10 @@ public:
+ 
+ private:
+     void onNewConnection(int fd, std::string who) {
+-        auto conn = std::make_unique<Connection>(loop_, fd, pool_.get());
++        auto conn = std::make_shared<Connection>(loop_, fd, pool_.get());  // ★6
+         conn->setCloseCallback([this](int d) { dead_.push_back(d); });
+         std::printf("[server] accept conn_fd=%d from %s\n", fd, who.c_str());
+-        conns_[fd] = std::move(conn);
++        conns_[fd] = conn;
+     }
+ 
+     void reapClosed() {
+@@ -381,7 +440,7 @@ private:
+     EventLoop* loop_;
+     std::unique_ptr<ThreadPool> pool_;
+     Acceptor acceptor_;
+-    std::unordered_map<int, std::unique_ptr<Connection>> conns_;
++    std::unordered_map<int, std::shared_ptr<Connection>> conns_;   // ★6
+     std::vector<int> dead_;
+ };
+ 

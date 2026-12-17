@@ -1,0 +1,6 @@
+[server] listening on 0.0.0.0:8080  listen_fd=3
+[server] accept conn_fd=4 from 127.0.0.1:51158
+[server] conn_fd=4 read 6 bytes
+[server] conn_fd=4 peer closed
+[server] conn_fd=4 closed
+[server] accept conn_fd=4 from 127.0.0.1:51162

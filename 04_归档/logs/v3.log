@@ -1,0 +1,24 @@
+[server] listening 8080  listen_fd=3  epfd=4
+[server] accept conn_fd=5 from 127.0.0.1:46410
+[server] fd=5 read 1 bytes, 缓冲里现在 1 字节
+[server] fd=5 缓冲里还剩 1 字节，等下一批（这就是半包）
+[server] fd=5 read 1 bytes, 缓冲里现在 2 字节
+[server] fd=5 缓冲里还剩 2 字节，等下一批（这就是半包）
+[server] fd=5 read 1 bytes, 缓冲里现在 3 字节
+[server] fd=5 缓冲里还剩 3 字节，等下一批（这就是半包）
+[server] fd=5 read 1 bytes, 缓冲里现在 4 字节
+[server] fd=5 缓冲里还剩 4 字节，等下一批（这就是半包）
+[server] fd=5 read 1 bytes, 缓冲里现在 5 字节
+[server] fd=5 缓冲里还剩 5 字节，等下一批（这就是半包）
+[server] fd=5 read 1 bytes, 缓冲里现在 6 字节
+[server] 切出一条完整消息 6 字节，缓冲还剩 0 字节
+[server] close fd=5 (peer closed)
+[server] accept conn_fd=5 from 127.0.0.1:46412
+[server] fd=5 read 6 bytes, 缓冲里现在 6 字节
+[server] 切出一条完整消息 3 字节，缓冲还剩 3 字节
+[server] 切出一条完整消息 3 字节，缓冲还剩 0 字节
+[server] close fd=5 (peer closed)
+[server] accept conn_fd=5 from 127.0.0.1:46418
+[server] fd=5 read 4 bytes, 缓冲里现在 4 字节
+[server] fd=5 缓冲里还剩 4 字节，等下一批（这就是半包）
+[server] close fd=5 (peer closed)

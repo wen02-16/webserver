@@ -1,0 +1,25 @@
+# ── 编译产物（没有扩展名的可执行文件）──
+04_归档/bin/
+01_参考实现/v1_echo
+01_参考实现/v1_noblock
+01_参考实现/v2_epoll
+01_参考实现/v3_buffer
+01_参考实现/v4_reactor
+01_参考实现/v5_http
+01_参考实现/v6_pool
+01_参考实现/v6a_slow_http
+01_参考实现/v6b_threadpool_test
+01_参考实现/v6c_pool_unsafe
+01_参考实现/v6d_eventfd_test
+02_我的手写/ex0*
+02_我的手写/ex1*
+!02_我的手写/*.cpp
+
+# ── 临时文件 ──
+*.o
+*.out
+core
+core.*
+
+# ── 待清理的草稿（已确认后可删除整个目录）──
+04_归档/trash/
