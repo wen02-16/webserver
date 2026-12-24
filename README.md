@@ -66,6 +66,12 @@ curl -i 'http://127.0.0.1:8080/nothing'
 > 两种 404 是故意分开的：**路由不存在** 和 **用户不存在** 状态码一样、解释不同，排错时一眼能分。
 > 如果在本地灌过 10 万行索引实验数据，`id=99` 会真实存在，返回 200 而不是 404。
 
+也可以让脚本一次跑完上面四条路由（会自己起停服务）：
+
+```bash
+bash scripts/smoke_v9.sh
+```
+
 一键编译全部版本（产物在 `04_归档/bin/`，忽略，不提交）：
 
 ```bash
@@ -149,7 +155,7 @@ sqlite3_bind_int(st, 1, id);
 03_文档/        总览、命令卡片、规格书、V9 交接/数据库/每步记录/改动对照/阅读导读/全链路
 04_归档/        实验截图和日志（V5_browser.png / V6_10conn*.png），logs/ 是证据
 05_语法例子/    每个语法点的最小可跑例子（智能指针 / lambda / 线程池）
-scripts/        build_all.sh 批量编译 / build_handwritten.sh 手写版编译 / init_db.sh 建演示库 / smoke_ex12.sh 冒烟
+scripts/        build_all.sh 批量编译 / build_handwritten.sh 手写版编译 / init_db.sh 建演示库 / smoke_v9.sh 冒烟 / smoke_ex12.sh 手写版冒烟
 data/           本地 app.db（不提交，init_db.sh 重建）
 ```
 
