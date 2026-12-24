@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # 编译所有源码到 04_归档/bin/，任何一处失败都会报出来。
+# 需要：g++（WSL）+ libsqlite3-dev（V9 的源码要链 -lsqlite3）
 #
 # 用法：bash scripts/build_all.sh
 
@@ -16,7 +17,7 @@ for f in 01_参考实现/*.cpp 02_我的手写/*.cpp 05_语法例子/*.cpp; do
     out="04_归档/bin/$name"
     err="/tmp/build_${name}.err"
 
-    if g++ -std=c++17 -g -O0 -Wall -pthread "$f" -o "$out" 2>"$err"; then
+    if g++ -std=c++17 -g -O0 -Wall -pthread "$f" -o "$out" -lsqlite3 2>"$err"; then
         warn=$(wc -l < "$err")
         printf 'OK    %-45s (警告 %s 行)\n' "$f" "$warn"
         ok=$((ok + 1))
