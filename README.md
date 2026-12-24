@@ -6,6 +6,8 @@
 
 **不是 nginx 竞品，是把"一台服务器怎么用很少的线程扛住很多连接"这件事，亲手走一遍。**
 
+最新发布：[V9 — SQLite 查询版](https://github.com/wen02-16/webserver/releases/tag/v9)
+
 ---
 
 ## 它现在能做什么
