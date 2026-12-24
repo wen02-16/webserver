@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ sqlite3 libsqlite3-dev curl iproute2
+
+      - name: Test README flow and V9 routes
+        run: bash scripts/ci_check.sh
+
+      - name: Build all versions
+        run: bash scripts/build_all.sh
