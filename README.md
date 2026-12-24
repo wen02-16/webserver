@@ -154,14 +154,15 @@ sqlite3_bind_int(st, 1, id);
 ## 目录结构
 
 ```
-01_参考实现/    跟着教程/书走出来的版本（v1 ~ v6_pool.cpp、v9a ~ v9d），外加 bin/
-02_我的手写/    合上参考自己默写的版本（ex01 ~ ex12）；草稿/ 里是编不过的中间稿
+01_参考实现/    参考轨（v 开头）：v1 ~ v6、v9a ~ v9d + 测试脚本；文件地图见 01_参考实现/README.md
+02_我的手写/    手写轨（ex 开头）：ex01 ~ ex12，和参考轨逐版对应；见 02_我的手写/README.md；草稿/ 里是编不过的中间稿
 03_文档/        总览、命令卡片、规格书、V9 交接/数据库/每步记录/改动对照/阅读导读/全链路
-04_归档/        实验截图和日志（V5_browser.png / V6_10conn*.png），logs/ 是证据
-05_语法例子/    每个语法点的最小可跑例子（智能指针 / lambda / 线程池）
-scripts/        build_all.sh 批量编译 / build_handwritten.sh 手写版编译 / init_db.sh 建演示库 / smoke_v9.sh 冒烟 / smoke_ex12.sh 手写版冒烟
+04_归档/        实验截图（V5_browser.png / V6_10conn*.png）；原始日志保留在本地，不入库
+scripts/        build_all.sh 批量编译 / build_handwritten.sh 手写版编译 / init_db.sh 建演示库 / smoke_v9.sh 冒烟 / smoke_ex12.sh 手写版冒烟 / ci_check.sh CI 断言
 data/           本地 app.db（不提交，init_db.sh 重建）
 ```
+
+**两条源码轨不是重复文件**：`01_参考实现/` 是跟着教程/书走出来的参考轨（`v` 开头），`02_我的手写/` 是我合上参考自己默写的版本（`ex` 开头），同名版本一一对应：V1↔`ex02`、V2↔`ex04`、V3↔`ex05`/`ex06`、V4↔`草稿/ex07`、V5↔`ex08`、V6↔`ex09`/`ex11`、V9↔`ex12_http_db`。每个文件干什么见两个目录各自的 README。
 
 编译产物统一进被忽略的目录（`01_参考实现/bin/` 或 `04_归档/bin/`），不进仓库。
 
