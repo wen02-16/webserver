@@ -26,6 +26,10 @@ data/*.db-journal
 data/*.db-wal
 data/*.db-shm
 
+# ── 本地语法练习与原始日志：保留在本机，不进仓库 ──
+05_语法例子/
+04_归档/logs/
+
 # ── 临时文件 ──
 *.o
 *.out
