@@ -1,5 +1,7 @@
 # C++ Web Server（V1 → V9 迭代）
 
+[![CI](https://github.com/wen02-16/webserver/actions/workflows/ci.yml/badge.svg)](https://github.com/wen02-16/webserver/actions/workflows/ci.yml)
+
 一个从零手写的 Linux Web 服务器：从阻塞 `echo` 起步，一路迭代到 **epoll Reactor + 线程池 + 最小 HTTP + SQLite 查询**。
 
 **不是 nginx 竞品，是把"一台服务器怎么用很少的线程扛住很多连接"这件事，亲手走一遍。**
