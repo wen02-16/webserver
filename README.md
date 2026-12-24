@@ -102,7 +102,7 @@ bash scripts/build_all.sh
 
 ---
 
-## 关键设计取舍（面试会问）
+## 关键设计取舍
 
 ### 为什么 worker 不直接操作连接对象
 
