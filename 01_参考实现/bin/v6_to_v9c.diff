@@ -1,0 +1,273 @@
+diff --git a/01_参考实现/v6_pool.cpp b/01_参考实现/v9c_http_db.cpp
+index 448004b..6fb5ed2 100644
+--- a/01_参考实现/v6_pool.cpp
++++ b/01_参考实现/v9c_http_db.cpp
+@@ -1,21 +1,25 @@
+-// v6_pool.cpp —— V6 第 3 步 (b)：方案 A，worker 不碰对象
++// v9c_http_db.cpp —— V9 第 3 步 (b)：V6 + SQLite 接线
+ //
+-// 相对 v6c_pool_unsafe（会读到垃圾 fd 的那版），改了 6 处（★标记）：
++// 这份文件是 v6_pool.cpp 的副本，只做了 7 处改动（★V9-1 到 ★V9-7）：
++//   ★1 加 <sqlite3.h>
++//   ★2 新增 Db 类：SQL → std::string，三档结局 200/404/500
++//   ★3 buildResponse 改成吃 target + Db*，做路由 + 查库；新增 parseId / makeResponse
++//   ★4 Connection 多一个 Db* db_（和 loop 一样是"借用"，不拥有）
++//   ★5 投任务时把 db 一起拷进 lambda（裸指针，跟 loop 同一待遇）
++//   ★6 HttpServer 多一个 Db* db_
++//   ★7 main 里先声明 Db 再声明 EventLoop/HttpServer（析构顺序）
+ //
+-//   ★1 加 <sys/eventfd.h>
+-//   ★2 EventLoop 多了三样：wakeupFd_（唤醒用的 eventfd）、pending_（别的线程投过来的任务）、
+-//      runInLoop()（投递接口）、doPending()（主线程执行）
+-//   ★3 Connection 继承 enable_shared_from_this，能交出 weak_ptr
+-//   ★4 handleread 里提交任务的写法变了：
+-//        旧：submit([this, msg]{ ... 直接改 this->out_ ... })      ← this 被交给别的线程
+-//        新：submit([loop, wp, fd, msg]{ 只算 resp; loop->runInLoop(...) })
+-//   ★5 Connection 加 finishResponse(resp)：这个函数只由主线程调用
+-//   ★6 conns_ 从 unique_ptr 改成 shared_ptr
++// 一句话：**V9 = V6 一字不动 + 在"算字符串"那一步插一条 SQL。**
+ //
+-// 一句话：worker 从头到尾**看不到 Connection 这个类型**，它只算字符串；
+-//         写回连接这件事，由主线程在自己这一轮里做。
++// 下面这段是 v6_pool.cpp 原始说明，保留作对照：
++//   V6 相对 v6c_pool_unsafe（会读到垃圾 fd 的那版），改了 6 处：
++//   ① 加 sys/eventfd.h  ② EventLoop 多 wakeupFd_/pending_/runInLoop/doPending
++//   ③ Connection 继承 enable_shared_from_this  ④ 投任务只传 [loop,wp,fd,msg]
++//   ⑤ 新增 finishResponse（只主线程调）  ⑥ conns_ 用 shared_ptr
++//   —— "worker 看不到 Connection 这个类型，它只算字符串"，这条在 V9 里仍然成立。
+ //
+-// 编译：g++ -std=c++17 -g -O0 -Wall -pthread v6_pool.cpp -o v6_pool
++// 编译：g++ -std=c++17 -g -O0 -Wall -pthread v9c_http_db.cpp -lsqlite3 -o v9c_http_db
++// 运行：./v9c_http_db ../data/app.db
+ 
+ #include <sys/socket.h>
+ #include <netinet/in.h>
+@@ -25,6 +29,8 @@
+ #include <sys/eventfd.h>      // ★1
+ #include <unistd.h>
+ 
++#include <sqlite3.h>          // ★V9-1
++
+ #include <cerrno>
+ #include <cstdint>
+ #include <cstdio>
+@@ -84,33 +90,129 @@ private:
+     bool stop_ = false;
+ };
+ 
++// ─────────────────────────────────────────────────────────────
++// ★V9-2 新增 Db 层：只干一件事，把 SQL 变成 std::string。
++// 它不知道 HTTP 是什么 —— 这是 V6 那条铁律的延伸：
++//   worker 只算字符串、不碰 Connection  →  Db 只产字符串、不碰 HTTP
++// ★ 现在 3 个 worker 共用同一个 db_，这是第③块（事务）要处理的洞。
++// ─────────────────────────────────────────────────────────────
++class Db {
++public:
++    // 三档结局，跟 HTTP 状态码对齐
++    struct Result { int code; std::string json; };
++
++    explicit Db(const char* path){
++        if(sqlite3_open(path,&db_)!=SQLITE_OK){
++            err_=std::string("open: ")+(db_?sqlite3_errmsg(db_):"no handle");
++            if(db_){ sqlite3_close(db_); db_=nullptr; }
++        }
++    }
++    ~Db(){ if(db_) sqlite3_close(db_); }
++
++    Db(const Db&)=delete;               // 一个句柄不能有两个主人
++    Db& operator=(const Db&)=delete;
++
++    bool good() const{return db_!=nullptr;}
++    const std::string& lastError() const{return err_;}
++
++    Result findUser(int id){
++        Result out; out.code=500; out.json="{\"error\":\"db error\"}";
++
++        sqlite3_stmt* st=nullptr;
++        if(sqlite3_prepare_v2(db_,"SELECT id,name,email FROM user WHERE id = ?",-1,&st,nullptr)!=SQLITE_OK){
++            err_=std::string("prepare: ")+sqlite3_errmsg(db_);
++            out.json="{\"error\":\"prepare failed\"}";
++            return out;                 // SQL 写错在这就返回，不往下走
++        }
++        sqlite3_bind_int(st,1,id);      // 问号从 1 数
++
++        int rc=sqlite3_step(st);
++        if(rc==SQLITE_ROW){             // 有数据 → 200
++            const char* name=(const char*)sqlite3_column_text(st,1);
++            const char* mail=(const char*)sqlite3_column_text(st,2);
++            out.code=200;
++            out.json="{\"id\":"+std::to_string(sqlite3_column_int(st,0))
++                    +",\"name\":\""+std::string(name?name:"")+"\""
++                    +",\"email\":\""+std::string(mail?mail:"")+"\"}";
++        }else if(rc==SQLITE_DONE){      // 查不到 → 404（这不是错误）
++            out.code=404;
++            out.json="{\"error\":\"user not found\"}";
++        }else{                          // 真出错（BUSY / ERROR）→ 500
++            err_=std::string("step: ")+sqlite3_errmsg(db_);
++            out.json="{\"error\":\"step failed\"}";
++        }
++        sqlite3_finalize(st);           // 列的指针上面已经拷进 std::string 了
++        return out;
++    }
++
++private:
++    sqlite3* db_=nullptr;
++    std::string err_;
++};
++
+ //HTTP请求行解析（纯函数：只读入参，不碰任何对象）
+-static void parseRequestline(int fd,const std::string&msg){
++//V9 改动：多返回一个 target，上层要做路由
++static std::string parseRequestline(int fd,const std::string&msg){
+     size_t eol=msg.find("\r\n");
+     std::string line=(eol==std::string::npos)?msg:msg.substr(0,eol);
+     size_t sp1=line.find(' ');
+     size_t sp2=(sp1==std::string::npos)?std::string::npos:line.find(' ',sp1+1);
+     if(sp1==std::string::npos||sp2==std::string::npos){
+         std::printf("[conn fd=%d] 请求行格式不对：%s\n",fd,line.c_str());
+-        return;
++        return "";
+     }
+     std::string method=line.substr(0,sp1);
+     std::string target=line.substr(sp1+1,sp2-sp1-1);
+     std::string version=line.substr(sp2+1);
+     std::printf("[conn fd=%d] 方法=%s  目标=%s  版本=%s\n",fd,method.c_str(),target.c_str(),version.c_str());
++    return target;
++}
++
++//从 /user?id=3 里取出 3；取不到数字返回 -1
++static int parseId(const std::string& target){
++    size_t q=target.find('?');
++    if(q==std::string::npos) return -1;
++    size_t p=target.find("id=",q);
++    if(p==std::string::npos) return -1;
++    p+=3;
++    int v=0; bool any=false;
++    while(p<target.size()&&target[p]>='0'&&target[p]<='9'){
++        v=v*10+(target[p]-'0'); ++p; any=true;
++    }
++    return any?v:-1;
+ }
+ 
+-static std::string buildResponse(){
+-    const std::string body="<h1>hello from V5</h1>\n";
++//拼一个响应：状态行 + 两个头 + 空行 + 体（跟 V5 的写法一样，只是能换状态码了）
++static std::string makeResponse(int code,const char* reason,const char* ctype,const std::string& body){
+     std::string r;
+-    r+="HTTP/1.1 200 OK\r\n";
+-    r+="Content-Type: text/html; charset=utf-8\r\n";
++    r+="HTTP/1.1 "+std::to_string(code)+" "+reason+"\r\n";
++    r+="Content-Type: "; r+=ctype; r+="\r\n";
+     r+="Content-Length: "+std::to_string(body.size())+"\r\n";
+     r+="\r\n";
+     r+=body;
+     return r;
+ }
+ 
++//★V9-3 V9 的核心：路由 + 查库 + 造响应。
++//   它仍然跑在 worker 线程里，仍然只返回 std::string。
++static std::string buildResponse(const std::string& target,Db* db){
++    // 路由一：/ → 保留欢迎页，证明老功能没坏
++    if(target.empty()||target=="/"){
++        return makeResponse(200,"OK","text/html; charset=utf-8","<h1>hello from V9</h1>\n");
++    }
++    // 路由二：/user?id=N → 查库
++    if(target=="/user"||target.compare(0,6,"/user?")==0){
++        int id=parseId(target);
++        if(id<0) return makeResponse(400,"Bad Request","application/json","{\"error\":\"missing id\"}");
++        Db::Result r=db->findUser(id);
++        if(r.code==200) return makeResponse(200,"OK","application/json",r.json);
++        if(r.code==404) return makeResponse(404,"Not Found","application/json",r.json);
++        return makeResponse(500,"Internal Server Error","application/json",r.json);
++    }
++    // 其它一律 404
++    return makeResponse(404,"Not Found","application/json","{\"error\":\"no route\"}");
++}
++
+ class EventLoop;
+ 
+ class channel{
+@@ -307,7 +409,7 @@ private:
+ // ★3 继承 enable_shared_from_this：能交出 weak_ptr 让别人"看一眼"
+ class Connection : public std::enable_shared_from_this<Connection> {
+ public:
+-    Connection(EventLoop* loop,int fd,ThreadPool* pool):loop_(loop),fd_(fd),pool_(pool){
++    Connection(EventLoop* loop,int fd,ThreadPool* pool,Db* db):loop_(loop),fd_(fd),pool_(pool),db_(db){
+         set_nonblock(fd_);
+         channel_=new channel(loop_,fd_);
+         channel_->setReadCallback([this]{handleread();});
+@@ -352,11 +454,12 @@ public:
+             std::weak_ptr<Connection> wp = weak_from_this();
+             int fdc = fd_;
+ 
+-            pool_->submit([loop, wp, fdc, msg]{
++            Db* db = db_;                       // ★V9-5 裸指针，跟 loop 一样是借用
++            pool_->submit([loop, wp, fdc, msg, db]{
+                 // 想看"并行"现象时，把下面这行打开（假活 1 秒）；定稿版保持关闭
+                 // usleep(1000000);
+-                parseRequestline(fdc, msg);         // 纯函数
+-                std::string resp = buildResponse(); // 纯函数
++                std::string target = parseRequestline(fdc, msg);   // 纯函数，多返回 target
++                std::string resp = buildResponse(target, db);      // 纯函数，查库 + 造响应
+                 loop->runInLoop([wp, resp]{         // 交给主线程去写
+                     if (auto self = wp.lock()) {    // ★ 房子还在吗？
+                         self->finishResponse(resp);
+@@ -404,6 +507,7 @@ private:
+     EventLoop* loop_;
+     int fd_;
+     ThreadPool* pool_;
++    Db* db_;                        // ★V9-4 每个连接拿到同一个 Db（和 loop 一样是借用）
+     channel* channel_=nullptr;
+     std::string in_;
+     std::string out_;
+@@ -413,10 +517,11 @@ private:
+ 
+ class HttpServer {
+ public:
+-    HttpServer(EventLoop* loop, uint16_t port)
++    HttpServer(EventLoop* loop, uint16_t port, Db* db)
+         : loop_(loop),
+           pool_(std::make_unique<ThreadPool>(3)),
+-          acceptor_(loop, port) {
++          acceptor_(loop, port),
++          db_(db) {
+         acceptor_.setNewConnectionCallback(
+             [this](int fd, std::string who) { onNewConnection(fd, std::move(who)); });
+         loop_->setPostDispatch([this] { reapClosed(); });
+@@ -426,7 +531,7 @@ public:
+ 
+ private:
+     void onNewConnection(int fd, std::string who) {
+-        auto conn = std::make_shared<Connection>(loop_, fd, pool_.get());  // ★6
++        auto conn = std::make_shared<Connection>(loop_, fd, pool_.get(), db_);  // ★6
+         conn->setCloseCallback([this](int d) { dead_.push_back(d); });
+         std::printf("[server] accept conn_fd=%d from %s\n", fd, who.c_str());
+         conns_[fd] = conn;
+@@ -442,13 +547,25 @@ private:
+     Acceptor acceptor_;
+     std::unordered_map<int, std::shared_ptr<Connection>> conns_;   // ★6
+     std::vector<int> dead_;
++    Db* db_;                        // ★V9-6 借用，真正的 Db 在 main 里
+ };
+ 
+-int main() {
++int main(int argc, char** argv) {
+     std::setvbuf(stdout, nullptr, _IONBF, 0);
+ 
++    // ★V9-7 db 必须比 server 先声明：server 析构要 join 3 个 worker，
++    //   那些 worker 手里还可能有 db 指针。先声明 = 后析构 = 撑得住。
++    //   （跟 V6 里 "loop 要在 server 之前声明" 是同一条规矩）
++    const char* dbPath = (argc > 1) ? argv[1] : "../data/app.db";
++    Db db(dbPath);
++    if (!db.good()) {
++        std::printf("[db] open failed: %s\n", db.lastError().c_str());
++        return 1;
++    }
++    std::printf("[db] opened %s\n", dbPath);
++
+     EventLoop loop;
+-    HttpServer server(&loop, 8080);
++    HttpServer server(&loop, 8080, &db);
+     server.start();
+     loop.loop();
+     return 0;

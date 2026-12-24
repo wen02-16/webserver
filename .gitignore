@@ -15,6 +15,17 @@
 02_我的手写/ex1*
 !02_我的手写/*.cpp
 
+# ── 01_参考实现/bin/：只留说明和 diff，编译出来的可执行文件不进仓库 ──
+01_参考实现/bin/*
+!01_参考实现/bin/README.md
+!01_参考实现/bin/*.diff
+
+# ── 本地数据库（体积大、含实验灌入的数据；用 scripts/init_db.sh 重建）──
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+
 # ── 临时文件 ──
 *.o
 *.out

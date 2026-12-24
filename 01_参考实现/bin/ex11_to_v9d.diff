@@ -1,0 +1,253 @@
+diff --git a/02_我的手写/ex11_pool.cpp b/01_参考实现/v9d_ex11_plus_db.cpp
+index 5427945..8b21f9c 100644
+--- a/02_我的手写/ex11_pool.cpp
++++ b/01_参考实现/v9d_ex11_plus_db.cpp
+@@ -1,3 +1,20 @@
++// v9d_ex11_plus_db.cpp —— 以【你手写的 ex11_pool.cpp】为基线的 V9 版
++//
++// 为什么有这个文件：v9c 是拿 v6_pool.cpp 当基线的，但你手写的是 ex11。
++// 这份 = ex11 + 7 处 V9 改动，**每处都标 ★V9-x，并注明原来在 ex11 的第几行**。
++// 你对着它改你自己的 ex11 就行。
++//
++//   ★V9-1  ex11 第 6-7 行    → 加 #include <sqlite3.h>
++//   ★V9-2  ex11 第 72-96 行  → 新增 Db 类；parseRequestline 改成返回 target；
++//                                buildResponse 改成吃 (target, db)
++//   ★V9-3  （全新）           → parseId 从 ?id=N 取数；makeResponse 拼响应
++//   ★V9-4  ex11 第 292 行     → Connection 构造多一个 Db* db；成员多加 db_
++//   ★V9-5  ex11 第 334-336 行 → 投任务时带上 db
++//   ★V9-6  ex11 第 392-395 / 405 / 416-420 行 → HttpServer 多一个 Db*
++//   ★V9-7  ex11 第 423-431 行 → main 先声明 Db，再声明 loop/server
++//
++// 编译：g++ -std=c++17 -g -O0 -Wall -pthread v9d_ex11_plus_db.cpp -lsqlite3 -o bin/v9d_ex11_plus_db
++// 运行：./bin/v9d_ex11_plus_db ../data/app.db
+ #include <sys/socket.h>
+ #include <netinet/in.h>
+ #include <arpa/inet.h>
+@@ -6,6 +23,8 @@
+ #include <sys/eventfd.h>
+ #include <unistd.h>
+ 
++#include <sqlite3.h>          // ★V9-1（ex11 原来没有这一行）
++
+ #include <cerrno>
+ #include <cstdint>
+ #include <cstdio>
+@@ -69,32 +88,127 @@ private:
+     bool stop_=false;
+ };
+ 
+-static void parseRequestline(int fd,const std::string&msg){
++// ═══════════════════════════════════════════════════════════════════════
++// ★V9-2（替换 ex11 第 72–96 行那段：原来只有一个 void parseRequestline
++//        和一个无参数的 buildResponse）
++//
++// 这一段是 V9 唯一"从无到有"的部分：Db 层。
++// 它只干一件事——把 SQL 变成 std::string，它不知道 HTTP 是什么。
++// ═══════════════════════════════════════════════════════════════════════
++class Db {
++public:
++    struct Result { int code; std::string json; };   // 200 / 404 / 500
++
++    explicit Db(const char* path){
++        if(sqlite3_open(path,&db_)!=SQLITE_OK){
++            err_=std::string("open: ")+(db_?sqlite3_errmsg(db_):"no handle");
++            if(db_){ sqlite3_close(db_); db_=nullptr; }
++        }
++    }
++    ~Db(){ if(db_) sqlite3_close(db_); }             // RAII：谁 open 谁 close
++
++    Db(const Db&)=delete;                            // 一个句柄不能有两个主人
++    Db& operator=(const Db&)=delete;
++
++    bool good() const{return db_!=nullptr;}
++    const std::string& lastError() const{return err_;}
++
++    Result findUser(int id){
++        Result out; out.code=500; out.json="{\"error\":\"db error\"}";
++        sqlite3_stmt* st=nullptr;
++
++        // 第 2 步 prepare：SQL 写错就在这报
++        if(sqlite3_prepare_v2(db_,"SELECT id,name,email FROM user WHERE id = ?",-1,&st,nullptr)!=SQLITE_OK){
++            err_=std::string("prepare: ")+sqlite3_errmsg(db_);
++            out.json="{\"error\":\"prepare failed\"}";
++            return out;
++        }
++        sqlite3_bind_int(st,1,id);                   // 第 3 步 bind（问号从 1 数）
++
++        int rc=sqlite3_step(st);                     // 第 4 步 step：三种结局
++        if(rc==SQLITE_ROW){                          //   有数据 → 200
++            const char* name=(const char*)sqlite3_column_text(st,1);   // 列从 0 数
++            const char* mail=(const char*)sqlite3_column_text(st,2);
++            out.code=200;
++            out.json="{\"id\":"+std::to_string(sqlite3_column_int(st,0))
++                    +",\"name\":\""+std::string(name?name:"")+"\""
++                    +",\"email\":\""+std::string(mail?mail:"")+"\"}";
++        }else if(rc==SQLITE_DONE){                   //   查不到 → 404（这不是错误）
++            out.code=404;
++            out.json="{\"error\":\"user not found\"}";
++        }else{                                       //   真出错（BUSY/ERROR）→ 500
++            err_=std::string("step: ")+sqlite3_errmsg(db_);
++            out.json="{\"error\":\"step failed\"}";
++        }
++        sqlite3_finalize(st);                        // 第 5 步：列的指针上面已拷走
++        return out;
++    }
++
++private:
++    sqlite3* db_=nullptr;
++    std::string err_;
++};
++
++// ★V9-2b：原来返回 void，现在把 target 交出去给路由用（其余一字未改）
++static std::string parseRequestline(int fd,const std::string&msg){
+     size_t eol=msg.find("\r\n");
+     std::string line=(eol==std::string::npos)?msg:msg.substr(0,eol);
+     size_t sp1=line.find(' ');
+     size_t sp2=(sp1==std::string::npos)?std::string::npos:line.find(' ',sp1+1);
+     if(sp1==std::string::npos||sp2==std::string::npos){
+         std::printf("[conn fd=%d] 请求行格式不对：%s\n",fd,line.c_str());
+-        return;
++        return "";
+     }
+     std::string method=line.substr(0,sp1);
+     std::string target=line.substr(sp1+1,sp2-sp1-1);
+     std::string version=line.substr(sp2+1);
+     std::printf("[conn fd=%d] 方法=%s  目标=%s  版本=%s\n",fd,method.c_str(),target.c_str(),version.c_str());
++    return target;                                   // ★ 新增这一行
++}
++
++// ★V9-3a（全新）：从 /user?id=3 里抠出 3；抠不到返回 -1
++static int parseId(const std::string& target){
++    size_t q=target.find('?');
++    if(q==std::string::npos) return -1;
++    size_t p=target.find("id=",q);
++    if(p==std::string::npos) return -1;
++    p+=3;
++    int v=0; bool any=false;
++    while(p<target.size()&&target[p]>='0'&&target[p]<='9'){
++        v=v*10+(target[p]-'0'); ++p; any=true;
++    }
++    return any?v:-1;
+ }
+ 
+-static std::string buildResponse(){
+-    const std::string body="<h1>hello from V5</h1>\n";
++// ★V9-3b（全新）：拼响应。原来 buildResponse 里写死 200，现在能换状态码
++static std::string makeResponse(int code,const char* reason,const char* ctype,const std::string& body){
+     std::string r;
+-    r+="HTTP/1.1 200 OK\r\n";
+-    r+="Content-Type: text/html; charset=utf-8\r\n";
++    r+="HTTP/1.1 "+std::to_string(code)+" "+reason+"\r\n";
++    r+="Content-Type: "; r+=ctype; r+="\r\n";
+     r+="Content-Length: "+std::to_string(body.size())+"\r\n";
+     r+="\r\n";
+     r+=body;
+     return r;
+ }
+ 
++// ★V9-2c：原来 buildResponse() 无入参、恒回死页；现在吃 (target, db) 做路由
++static std::string buildResponse(const std::string& target,Db* db){
++    if(target.empty()||target=="/"){                 // 路由一：保留欢迎页
++        return makeResponse(200,"OK","text/html; charset=utf-8","<h1>hello from V9</h1>\n");
++    }
++    if(target=="/user"||target.compare(0,6,"/user?")==0){   // 路由二：查库
++        int id=parseId(target);
++        if(id<0) return makeResponse(400,"Bad Request","application/json","{\"error\":\"missing id\"}");
++        Db::Result r=db->findUser(id);
++        if(r.code==200) return makeResponse(200,"OK","application/json",r.json);
++        if(r.code==404) return makeResponse(404,"Not Found","application/json",r.json);
++        return makeResponse(500,"Internal Server Error","application/json",r.json);
++    }
++    return makeResponse(404,"Not Found","application/json","{\"error\":\"no route\"}");
++}
++// ═══════════════════════════════════════════════════════════════════════
++// ★V9-2 结束（往下就是你的 ex11 原文，只在 5 个地方插了 Db*）
++
+ class EventLoop;
+ 
+ class channel{
+@@ -289,7 +403,8 @@ private:
+ 
+ class Connection : public std::enable_shared_from_this<Connection> {
+ public:
+-    Connection(EventLoop* loop,int fd,ThreadPool* pool):loop_(loop),fd_(fd),pool_(pool){
++    // ★V9-4（ex11 第 292 行）：构造多一个 Db* db；初始化列表末尾加 db_(db)
++    Connection(EventLoop* loop,int fd,ThreadPool* pool,Db* db):loop_(loop),fd_(fd),pool_(pool),db_(db){
+         set_nonblock(fd_);
+         channel_=new channel(loop_,fd_);
+         channel_->setReadCallback([this]{handleread();});
+@@ -331,9 +446,11 @@ public:
+             std::weak_ptr<Connection> wp=weak_from_this();
+             int fdc=fd_;
+ 
+-            pool_->submit([loop, wp, fdc, msg]{
+-                parseRequestline(fdc, msg);         
+-                std::string resp = buildResponse(); 
++            Db* db=db_;                              // ★V9-5（ex11 第 334 行）：把 db 带进任务
++            pool_->submit([loop, wp, fdc, msg, db]{
++                // ★V9-5b：parse 多返回 target，buildResponse 吃 (target, db)
++                std::string target = parseRequestline(fdc, msg);         
++                std::string resp = buildResponse(target, db);   // ★V9-5c 
+                 loop->runInLoop([wp, resp]{         
+                     if (auto self = wp.lock()) {    
+                         self->finishResponse(resp);
+@@ -380,6 +497,7 @@ private:
+     EventLoop* loop_;
+     int fd_;
+     ThreadPool* pool_;
++    Db* db_;                    // ★V9-4b（ex11 第 380-383 行那块成员里新加）：借用，不拥有
+     channel* channel_=nullptr;
+     std::string in_;
+     std::string out_;
+@@ -389,10 +507,12 @@ private:
+ 
+ class HttpServer {
+ public:
+-    HttpServer(EventLoop* loop, uint16_t port)
++    // ★V9-6（ex11 第 392-395 行）：HttpServer 构造多一个 Db* db，末尾 db_(db)
++    HttpServer(EventLoop* loop, uint16_t port, Db* db)
+         : loop_(loop),
+           pool_(std::make_unique<ThreadPool>(3)),
+-          acceptor_(loop, port) {
++          acceptor_(loop, port),
++          db_(db) {
+         acceptor_.setNewConnectionCallback(
+             [this](int fd, std::string who) { onNewConnection(fd, std::move(who)); });
+         loop_->setPostDispatch([this] { reapClosed(); });
+@@ -402,7 +522,7 @@ public:
+ 
+ private:
+     void onNewConnection(int fd, std::string who) {
+-        auto conn = std::make_shared<Connection>(loop_, fd, pool_.get());  
++        auto conn = std::make_shared<Connection>(loop_, fd, pool_.get(), db_);  
+         conn->setCloseCallback([this](int d) { dead_.push_back(d); });
+         std::printf("[server] accept conn_fd=%d from %s\n", fd, who.c_str());
+         conns_[fd] = conn;
+@@ -418,13 +538,25 @@ private:
+     Acceptor acceptor_;
+     std::unordered_map<int, std::shared_ptr<Connection>> conns_;   
+     std::vector<int> dead_;
++    Db* db_;                    // ★V9-6c（ex11 第 416-420 行那块成员里新加）：借用
+ };
+ 
+-int main() {
++// ★V9-7（ex11 第 423-431 行）：main 多了参数；Db 必须比 server 先声明
++//   为什么：析构反序 → server 先死，它析构要 join 3 个 worker，
++//   那些 worker 手里还有 db 指针。Db 后死才撑得住（同 V6 里 loop 那条规矩）。
++int main(int argc, char** argv) {
+     std::setvbuf(stdout, nullptr, _IONBF, 0);
+ 
++    const char* dbPath = (argc > 1) ? argv[1] : "../data/app.db";
++    Db db(dbPath);
++    if (!db.good()) {
++        std::printf("[db] open failed: %s\n", db.lastError().c_str());
++        return 1;
++    }
++    std::printf("[db] opened %s\n", dbPath);
++
+     EventLoop loop;
+-    HttpServer server(&loop, 8080);
++    HttpServer server(&loop, 8080, &db);
+     server.start();
+     loop.loop();
+     return 0;
